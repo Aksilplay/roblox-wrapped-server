@@ -1,0 +1,417 @@
+require('dotenv').config();
+const express = require('express');
+
+const app = express();
+app.use(express.json());
+
+const PORT = process.env.PORT || 3000;
+const API_SECRET = process.env.API_SECRET || 'my_super_secret_key_2026';
+const ROBLOSECURITY = (process.env.ROBLOSECURITY || '').trim();
+
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // Кэш на 24 часа
+const cache = new Map();
+const inFlight = new Map();
+
+// Очередь запросов с поддержкой приоритета (платный пропуск очереди)
+const normalQueue = [];
+const priorityQueue = [];
+let activeWorkers = 0;
+const MAX_CONCURRENT = 2;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function fetchJson(url, options = {}, useCookie = false, retries = 2) {
+  const headers = {
+    'Accept': 'application/json',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) RobloxRecapBot/1.0',
+    ...(options.headers || {})
+  };
+  if (useCookie && ROBLOSECURITY) {
+    headers['Cookie'] = `.ROBLOSECURITY=${ROBLOSECURITY}`;
+  }
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, { ...options, headers });
+      if (res.status === 429) {
+        await sleep(1200 * (attempt + 1));
+        continue;
+      }
+      if (!res.ok) {
+        return { ok: false, status: res.status, data: null };
+      }
+      const data = await res.json();
+      return { ok: true, status: res.status, data };
+    } catch (err) {
+      if (attempt === retries) return { ok: false, status: 500, data: null };
+      await sleep(600);
+    }
+  }
+  return { ok: false, status: 429, data: null };
+}
+
+function enqueueTask(taskFn, priority = false) {
+  return new Promise((resolve, reject) => {
+    const item = { taskFn, resolve, reject, enqueuedAt: Date.now() };
+    if (priority) priorityQueue.push(item);
+    else normalQueue.push(item);
+    processQueue();
+  });
+}
+
+function processQueue() {
+  if (activeWorkers >= MAX_CONCURRENT) return;
+  const next = priorityQueue.shift() || normalQueue.shift();
+  if (!next) return;
+
+  activeWorkers++;
+  next.taskFn()
+    .then(next.resolve)
+    .catch(next.reject)
+    .finally(() => {
+      activeWorkers--;
+      processQueue();
+    });
+}
+
+// Перевод никнейма в UserId (для режима "Шпион")
+async function resolveUserId(identifier) {
+  if (/^\d+$/.test(String(identifier))) {
+    return Number(identifier);
+  }
+  const res = await fetchJson('https://users.roblox.com/v1/usernames/users', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ usernames: [String(identifier)], excludeBannedUsers: false })
+  });
+  if (res.ok && res.data?.data?.length > 0) {
+    return res.data.data[0].id;
+  }
+  return null;
+}
+
+// Основной пайплайн сбора статистики за 2026 и 2025 годы
+async function buildUserRecap(userId) {
+  // 1. Базовая информация о профиле
+  const userRes = await fetchJson(`https://users.roblox.com/v1/users/${userId}`);
+  if (!userRes.ok || !userRes.data) {
+    throw new Error('USER_NOT_FOUND');
+  }
+  const user = userRes.data;
+  const createdDate = new Date(user.created);
+  const daysOnPlatform = Math.max(1, Math.floor((Date.now() - createdDate.getTime()) / (1000 * 60 * 60 * 24)));
+
+  // 2. Друзья и группы (параллельно)
+  const [friendsRes, groupsRes, avatarRes] = await Promise.all([
+    fetchJson(`https://friends.roblox.com/v1/users/${userId}/friends/count`),
+    fetchJson(`https://groups.roblox.com/v2/users/${userId}/groups/roles`),
+    fetchJson(`https://avatar.roblox.com/v1/users/${userId}/avatar`)
+  ]);
+
+  const friendsCount = friendsRes.ok ? (friendsRes.data?.count || 0) : 0;
+  const groupsCount = groupsRes.ok ? (groupsRes.data?.data?.length || 0) : 0;
+
+  // 3. Оценка текущего скина и самого дорогого аксессуара
+  let skinValue = 0;
+  let topItem = 'Классический стиль';
+  let topItemPrice = -1;
+  let outfitsCount = 0;
+
+  const outfitsRes = await fetchJson(`https://avatar.roblox.com/v1/users/${userId}/outfits?isEditable=true&itemsPerPage=50`);
+  if (outfitsRes.ok && Array.isArray(outfitsRes.data?.data)) {
+    outfitsCount = outfitsRes.data.data.length;
+  }
+
+  if (avatarRes.ok && Array.isArray(avatarRes.data?.assets) && avatarRes.data.assets.length > 0) {
+    const assets = avatarRes.data.assets;
+    const itemDetails = await Promise.all(
+      assets.slice(0, 15).map(async (asset) => {
+        const info = await fetchJson(`https://economy.roblox.com/v2/assets/${asset.id}/details`);
+        const price = info.ok ? (info.data?.PriceInRobux || 0) : 0;
+        return { name: asset.name, price };
+      })
+    );
+    for (const it of itemDetails) {
+      skinValue += it.price;
+      if (it.price > topItemPrice) {
+        topItemPrice = it.price;
+        topItem = it.name;
+      }
+    }
+  }
+
+  // 4. Парсинг бейджей за 2026 и 2025 годы с ранним выходом
+  let isPrivate = false;
+  let cursor = '';
+  let pagesFetched = 0;
+  const MAX_PAGES = 18; // Защита от слишком долгих аккаунтов
+
+  const badges2026 = [];
+  const badges2025 = [];
+  let stopEarly = false;
+
+  while (pagesFetched < MAX_PAGES && !stopEarly) {
+    const url = `https://badges.roblox.com/v1/users/${userId}/badges?limit=100&sortOrder=Desc${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+    const listRes = await fetchJson(url);
+
+    if (listRes.status === 403) {
+      isPrivate = true;
+      break;
+    }
+    if (!listRes.ok || !Array.isArray(listRes.data?.data) || listRes.data.data.length === 0) {
+      break;
+    }
+
+    const pageBadges = listRes.data.data;
+    const ids = pageBadges.map((b) => b.id).join(',');
+
+    // Запрос точных дат получения бейджей (требует куку бота)
+    const datesRes = await fetchJson(
+      `https://badges.roblox.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${ids}`,
+      {},
+      true
+    );
+
+    if (datesRes.status === 403 || (datesRes.ok && (!datesRes.data?.data || datesRes.data.data.length === 0))) {
+      isPrivate = true;
+      break;
+    }
+
+    const dateMap = new Map();
+    if (datesRes.ok && Array.isArray(datesRes.data?.data)) {
+      for (const d of datesRes.data.data) {
+        dateMap.set(d.badgeId, new Date(d.awardedDate));
+      }
+    }
+
+    for (const b of pageBadges) {
+      const dt = dateMap.get(b.id);
+      if (!dt || Number.isNaN(dt.getTime())) continue;
+      const year = dt.getUTCFullYear();
+
+      if (year === 2026) {
+        badges2026.push({ ...b, awardedAt: dt });
+      } else if (year === 2025) {
+        badges2025.push({ ...b, awardedAt: dt });
+      } else if (year < 2025) {
+        stopEarly = true;
+        break;
+      }
+    }
+
+    cursor = listRes.data.nextPageCursor;
+    if (!cursor) break;
+    pagesFetched++;
+    await sleep(280); // Пауза между страницами против 429
+  }
+
+  // 5. Анализ бейджей 2026 года
+  const months = new Array(12).fill(0);
+  const gameCounts = new Map(); // universeId -> { count, name, rootPlaceId }
+  const activeDaysSet = new Set();
+  const hourBuckets = { night: 0, day: 0, evening: 0 };
+
+  let rarestBadge = null;
+  let hardcoreCount = 0;
+
+  // Сортируем от старых к новым внутри 2026 для первой/последней игры
+  badges2026.sort((a, b) => a.awardedAt - b.awardedAt);
+
+  for (const b of badges2026) {
+    const dt = b.awardedAt;
+    months[dt.getUTCMonth()]++;
+    activeDaysSet.add(dt.toISOString().slice(0, 10));
+
+    const h = (dt.getUTCHours() + 3) % 24; // Поправка на МСК (UTC+3)
+    if (h >= 22 || h < 5) hourBuckets.night++;
+    else if (h >= 17) hourBuckets.evening++;
+    else hourBuckets.day++;
+
+    const winRate = b.statistics?.winRatePercentage ?? 100;
+    if (winRate < 1.0) hardcoreCount++;
+    if (!rarestBadge || winRate < rarestBadge.winRate) {
+      rarestBadge = {
+        id: b.id,
+        name: b.name,
+        winRate: Number(winRate.toFixed(2)),
+        gameName: b.awarder?.name || 'Roblox Experience'
+      };
+    }
+
+    const uId = b.awarder?.id;
+    if (uId) {
+      const prev = gameCounts.get(uId) || { universeId: uId, name: b.awarder?.name || 'Unknown', count: 0 };
+      prev.count++;
+      gameCounts.set(uId, prev);
+    }
+  }
+
+  // Вычисляем максимальный стрик дней подряд
+  const sortedDays = Array.from(activeDaysSet).sort();
+  let maxStreak = sortedDays.length > 0 ? 1 : 0;
+  let curStreak = 1;
+  for (let i = 1; i < sortedDays.length; i++) {
+    const diff = (new Date(sortedDays[i]) - new Date(sortedDays[i - 1])) / (1000 * 60 * 60 * 24);
+    if (diff === 1) {
+      curStreak++;
+      if (curStreak > maxStreak) maxStreak = curStreak;
+    } else {
+      curStreak = 1;
+    }
+  }
+
+  // Топ-3 игры и жанр
+  const sortedGames = Array.from(gameCounts.values()).sort((a, b) => b.count - a.count);
+  const top3Raw = sortedGames.slice(0, 3);
+  let favGenre = 'Приключения';
+
+  if (top3Raw.length > 0) {
+    const uIds = top3Raw.map((g) => g.universeId).join(',');
+    const gamesInfo = await fetchJson(`https://games.roblox.com/v1/games?universeIds=${uIds}`);
+    if (gamesInfo.ok && Array.isArray(gamesInfo.data?.data)) {
+      const infoMap = new Map(gamesInfo.data.data.map((g) => [g.id, g]));
+      for (const g of top3Raw) {
+        const meta = infoMap.get(g.universeId);
+        if (meta) {
+          g.name = meta.name || g.name;
+          g.rootPlaceId = meta.rootPlaceId || 0;
+          g.genre = meta.genre || 'All';
+        }
+      }
+      favGenre = top3Raw[0].genre || 'All';
+    }
+  }
+
+  // 6. Геймпассы (если инвентарь открыт)
+  let passesValue = 0;
+  let passesCount = 0;
+  if (!isPrivate) {
+    const gpRes = await fetchJson(`https://inventory.roblox.com/v1/users/${userId}/assets/collectibles?limit=25`);
+    const passListRes = await fetchJson(`https://apis.roblox.com/game-passes/v1/users/${userId}/game-passes?count=50`);
+    if (passListRes.ok && Array.isArray(passListRes.data?.gamePasses)) {
+      passesCount = passListRes.data.gamePasses.length;
+      for (const gp of passListRes.data.gamePasses) {
+        passesValue += gp.price || 0;
+      }
+    } else if (gpRes.ok && Array.isArray(gpRes.data?.data)) {
+      for (const item of gpRes.data.data) {
+        passesValue += item.recentAveragePrice || 0;
+      }
+    }
+  }
+
+  // Хронотип и архетип игрока
+  let chrono = 'Дневной исследователь';
+  if (hourBuckets.night >= hourBuckets.evening && hourBuckets.night >= hourBuckets.day) {
+    chrono = 'Ночной игрок';
+  } else if (hourBuckets.evening >= hourBuckets.day) {
+    chrono = 'Вечерний геймер';
+  }
+
+  let archetype = 'Исследователь миров';
+  if (hardcoreCount >= 5 || (rarestBadge && rarestBadge.winRate < 0.5)) {
+    archetype = 'Охотник за хардкором';
+  } else if (hourBuckets.night > badges2026.length * 0.4) {
+    archetype = 'Ночной житель плейсов';
+  } else if (skinValue >= 3000) {
+    archetype = 'Икона стиля';
+  } else if (sortedGames.length >= 35) {
+    archetype = 'Коллекционер плейсов';
+  }
+
+  const b26Count = badges2026.length;
+  const b25Count = badges2025.length;
+  const deltaPct = b25Count > 0 ? Math.round(((b26Count - b25Count) / b25Count) * 100) : (b26Count > 0 ? 100 : 0);
+
+  return {
+    userId: user.id,
+    name: user.name,
+    displayName: user.displayName,
+    created: user.created,
+    daysOnPlatform,
+    friendsCount,
+    groupsCount,
+    isPrivate,
+    badges2026: b26Count,
+    badges2025: b25Count,
+    deltaPct,
+    months,
+    streak: maxStreak,
+    chrono,
+    firstGame: badges2026[0]?.awarder?.name || 'Roblox',
+    lastGame: badges2026[badges2026.length - 1]?.awarder?.name || 'Roblox',
+    uniqueGames: sortedGames.length,
+    favGenre,
+    topGames: top3Raw,
+    rarestBadge: rarestBadge || { id: 0, name: 'Первые шаги', winRate: 50.0, gameName: 'Roblox' },
+    hardcoreCount,
+    skinValue,
+    topItem,
+    outfitsCount,
+    passesValue,
+    passesCount,
+    archetype,
+    generatedAt: Date.now()
+  };
+}
+
+// Эндпоинт проверки здоровья сервера
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    queueLength: normalQueue.length + priorityQueue.length,
+    activeWorkers,
+    hasCookie: Boolean(ROBLOSECURITY)
+  });
+});
+
+// Главный эндпоинт для Roblox HttpService
+app.get('/api/recap/:target', async (req, res) => {
+  const auth = req.headers['x-api-key'];
+  if (auth !== API_SECRET) {
+    return res.status(401).json({ error: 'UNAUTHORIZED' });
+  }
+
+  const target = req.params.target;
+  const isPriority = req.query.priority === '1';
+  const forceRefresh = req.query.refresh === '1';
+
+  const userId = await resolveUserId(target);
+  if (!userId) {
+    return res.status(404).json({ error: 'PLAYER_NOT_FOUND' });
+  }
+
+  // Проверка кэша
+  const cached = cache.get(userId);
+  if (!forceRefresh && cached && Date.now() - cached.generatedAt < CACHE_TTL_MS) {
+    return res.json({ cached: true, queuePosition: 0, data: cached });
+  }
+
+  // Если этот игрок уже парсится прямо сейчас — ждём тот же промис
+  if (inFlight.has(userId)) {
+    try {
+      const data = await inFlight.get(userId);
+      return res.json({ cached: false, queuePosition: 0, data });
+    } catch (e) {
+      return res.status(500).json({ error: e.message });
+    }
+  }
+
+  const queuePosition = isPriority ? 1 : normalQueue.length + activeWorkers + 1;
+  const promise = enqueueTask(() => buildUserRecap(userId), isPriority);
+  inFlight.set(userId, promise);
+
+  try {
+    const data = await promise;
+    cache.set(userId, data);
+    inFlight.delete(userId);
+    res.json({ cached: false, queuePosition, data });
+  } catch (err) {
+    inFlight.delete(userId);
+    res.status(500).json({ error: err.message || 'INTERNAL_ERROR' });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`Roblox 2026 Recap Server running on http://localhost:${PORT}`);
+});
