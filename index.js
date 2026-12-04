@@ -152,7 +152,7 @@ async function buildUserRecap(userId) {
 
   while (pagesFetched < MAX_PAGES && !stopEarly) {
     const url = `https://badges.roblox.com/v1/users/${userId}/badges?limit=100&sortOrder=Desc${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
-    const listRes = await fetchJson(url, {}, false, 3);
+    const listRes = await fetchJson(url, {}, true, 3);
 
     if (listRes.status === 403) {
       isPrivate = true;
@@ -170,11 +170,11 @@ async function buildUserRecap(userId) {
     for (let i = 0; i < pageBadges.length; i += 50) {
       const chunkIds = pageBadges.slice(i, i + 50).map((b) => b.id).join(',');
       const datesRes = await fetchJson(
-        `https://badges.roblox.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${chunkIds}`,
-        {},
-        false,
-        3
-      );
+      `https://badges.roblox.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${chunkIds}`,
+      {},
+      true,
+      3
+    );
 
       if (!datesRes.ok) {
         console.warn(`[Recap] awarded-dates failed for ${userId}: status=${datesRes.status}`);
