@@ -155,6 +155,7 @@ async function buildUserRecap(userId) {
     const listRes = await fetchJson(url, {}, true, 3);
 
     if (listRes.status === 403) {
+      console.warn(`[Recap] badges list 403 (private) for ${userId}`);
       isPrivate = true;
       break;
     }
@@ -210,6 +211,7 @@ async function buildUserRecap(userId) {
   }
 
   // 5. Анализ бейджей 2026 года
+  console.log(`[Recap] ${userId} done: 2026=${badges2026.length}, 2025=${badges2025.length}, pages=${pagesFetched}, isPrivate=${isPrivate}`);
   const months = new Array(12).fill(0);
   const gameCounts = new Map(); // universeId -> { count, name, rootPlaceId }
   const activeDaysSet = new Set();
