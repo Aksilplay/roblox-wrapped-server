@@ -141,22 +141,23 @@ async function buildUserRecap(userId) {
     }
   }
 
-  // 4. Парсинг бейджей за 2026 и 2025 годы с ранним выходом
+ // 4. Парсинг бейджей за 2026 и 2025 годы с ранним выходом
   let isPrivate = false;
   let cursor = '';
   let pagesFetched = 0;
-  const MAX_PAGES = 18;
+  const MAX_PAGES = 6;
 
   const badges2026 = [];
   const badges2025 = [];
   let stopEarly = false;
+  let consecutiveDateErrors = 0;
 
   const authCheck = await fetchJson('https://users.roblox.com/v1/users/authenticated', {}, true, 0);
-  console.log(`[Recap] cookie check: ok=${authCheck.ok} status=${authCheck.status} user=${authCheck.data?.name || 'none'} body=${authCheck.errorText || ''}`);
+  console.log(`[Recap] cookie check: ok=${authCheck.ok} status=${authCheck.status} user=${authCheck.data?.name || 'none'}`);
 
   while (pagesFetched < MAX_PAGES && !stopEarly) {
     const url = `https://badges.roblox.com/v1/users/${userId}/badges?limit=100&sortOrder=Desc${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
-    const listRes = await fetchJson(url, {}, true, 3);
+    const listRes = await fetchJson(url, {}, true, 2);
 
     if (listRes.status === 403) {
       console.warn(`[Recap] badges list 403 for ${userId}: ${listRes.errorText}`);
@@ -169,27 +170,37 @@ async function buildUserRecap(userId) {
     }
 
     const pageBadges = listRes.data.data;
+    const allIds = pageBadges.map((b) => b.id).join(',');
     const dateMap = new Map();
 
-    for (let i = 0; i < pageBadges.length; i += 50) {
-      const chunkIds = pageBadges.slice(i, i + 50).map((b) => b.id).join(',');
-      const datesRes = await fetchJson(
-        `https://badges.roblox.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${chunkIds}`,
+    // 1 запрос на всю страницу (100 ID): сначала через roproxy, при ошибке — напрямую с кукой
+    let datesRes = await fetchJson(
+      `https://badges.roproxy.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${allIds}`,
+      {},
+      false,
+      1
+    );
+    if (!datesRes.ok) {
+      await sleep(800);
+      datesRes = await fetchJson(
+        `https://badges.roblox.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${allIds}`,
         {},
         true,
-        3
+        1
       );
+    }
 
-      if (!datesRes.ok) {
-        console.warn(`[Recap] awarded-dates failed for ${userId}: status=${datesRes.status} body=${datesRes.errorText}`);
-        continue;
-      }
+    if (!datesRes.ok) {
+      console.warn(`[Recap] awarded-dates failed for ${userId}: status=${datesRes.status} body=${datesRes.errorText}`);
+      consecutiveDateErrors++;
+      if (consecutiveDateErrors >= 2) break;
+    } else {
+      consecutiveDateErrors = 0;
       if (Array.isArray(datesRes.data?.data)) {
         for (const d of datesRes.data.data) {
           dateMap.set(d.badgeId, new Date(d.awardedDate));
         }
       }
-      await sleep(150);
     }
 
     for (const b of pageBadges) {
@@ -210,7 +221,7 @@ async function buildUserRecap(userId) {
     cursor = listRes.data.nextPageCursor;
     if (!cursor) break;
     pagesFetched++;
-    await sleep(300);
+    await sleep(1000);
   }
 
   // 5. Анализ бейджей 2026 года
