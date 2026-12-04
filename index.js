@@ -263,7 +263,7 @@ async function buildUserRecap(userId) {
   // 5. Анализ бейджей 2026 года
   console.log(`[Recap] ${userId} done: 2026=${badges2026.length}, 2025=${badges2025.length}, raw=${rawRecentBadges.length}, datesBlocked=${datesBlocked}, isPrivate=${isPrivate}`);
   const months = new Array(12).fill(0);
-  const gameCounts = new Map();
+  const gameCounts = new Map(); // placeId -> { placeId, name, count }
   const activeDaysSet = new Set();
   const hourBuckets = { night: 0, day: 0, evening: 0 };
 
@@ -283,24 +283,30 @@ async function buildUserRecap(userId) {
     else if (h >= 17) hourBuckets.evening++;
     else hourBuckets.day++;
 
-    const rawWinRate = b.statistics?.winRatePercentage ?? 1;
-    const winRate = rawWinRate <= 1 ? rawWinRate * 100 : rawWinRate;
-    if (winRate < 1.0) hardcoreCount++;
-    if (!rarestBadge || winRate < rarestBadge.winRate) {
-      rarestBadge = {
-        id: b.id,
-        name: b.name,
-        winRate: Number(winRate.toFixed(2)),
-        universeId: b.awarder?.id || 0,
-        gameName: 'Roblox Experience'
-      };
+    // Отсеиваем "мёртвые" плейсы с 0% за вчера и отключённые бейджи
+    const rawWinRate = b.statistics?.winRatePercentage ?? 0;
+    const winRate = rawWinRate > 0 && rawWinRate <= 1 ? rawWinRate * 100 : rawWinRate;
+    const awardedCount = b.statistics?.awardedCount || 0;
+    const isValidRarity = b.enabled !== false && winRate >= 0.05 && awardedCount >= 50;
+
+    if (isValidRarity) {
+      if (winRate < 1.0) hardcoreCount++;
+      if (!rarestBadge || winRate < rarestBadge.winRate) {
+        rarestBadge = {
+          id: b.id,
+          name: b.name,
+          winRate: Number(winRate.toFixed(2)),
+          placeId: b.awarder?.id || 0,
+          gameName: 'Roblox Experience'
+        };
+      }
     }
 
-    const uId = b.awarder?.id;
-    if (uId) {
-      const prev = gameCounts.get(uId) || { universeId: uId, name: 'Roblox Experience', count: 0 };
+    const pId = b.awarder?.id;
+    if (pId) {
+      const prev = gameCounts.get(pId) || { placeId: pId, name: 'Roblox Experience', count: 0 };
       prev.count++;
-      gameCounts.set(uId, prev);
+      gameCounts.set(pId, prev);
     }
   }
 
@@ -318,58 +324,83 @@ async function buildUserRecap(userId) {
     }
   }
 
-  // Топ-3 игры + подгружаем реальные названия для топ-3, первой, последней и редчайшей игры
+  // Топ-3 игры: получаем реальные названия и universeId по PlaceId через multiget-place-details
   const sortedGames = Array.from(gameCounts.values()).sort((a, b) => b.count - a.count);
   const top3Raw = sortedGames.slice(0, 3);
   let favGenre = 'Приключения';
 
-  const firstUId = badges2026[0]?.awarder?.id;
-  const lastUId = badges2026[badges2026.length - 1]?.awarder?.id;
-  const rareUId = rarestBadge?.universeId;
+  const firstPId = badges2026[0]?.awarder?.id;
+  const lastPId = badges2026[badges2026.length - 1]?.awarder?.id;
+  const rarePId = rarestBadge?.placeId;
 
-  const universeIdsToFetch = new Set(top3Raw.map((g) => g.universeId));
-  if (firstUId) universeIdsToFetch.add(firstUId);
-  if (lastUId) universeIdsToFetch.add(lastUId);
-  if (rareUId) universeIdsToFetch.add(rareUId);
+  const placeIdsToFetch = new Set(top3Raw.map((g) => g.placeId));
+  if (firstPId) placeIdsToFetch.add(firstPId);
+  if (lastPId) placeIdsToFetch.add(lastPId);
+  if (rarePId) placeIdsToFetch.add(rarePId);
 
-  const universeNameMap = new Map();
-  if (universeIdsToFetch.size > 0) {
-    const uIds = Array.from(universeIdsToFetch).join(',');
-    const gamesInfo = await fetchJson(`https://games.roblox.com/v1/games?universeIds=${uIds}`);
-    if (gamesInfo.ok && Array.isArray(gamesInfo.data?.data)) {
-      const infoMap = new Map(gamesInfo.data.data.map((g) => [g.id, g]));
-      for (const [id, meta] of infoMap.entries()) {
-        universeNameMap.set(id, meta.name);
-      }
-      for (const g of top3Raw) {
-        const meta = infoMap.get(g.universeId);
-        if (meta) {
-          g.name = meta.name || g.name;
-          g.rootPlaceId = meta.rootPlaceId || 0;
-          g.genre = meta.genre || 'All';
+  const placeNameMap = new Map();
+  const placeToUniverse = new Map();
+
+  if (placeIdsToFetch.size > 0) {
+    const queryPlaces = Array.from(placeIdsToFetch).map((id) => `placeIds=${id}`).join('&');
+    const placesInfo = await fetchJson(
+      `https://games.roblox.com/v1/games/multiget-place-details?${queryPlaces}`,
+      {},
+      true,
+      2
+    );
+
+    if (placesInfo.ok && Array.isArray(placesInfo.data)) {
+      for (const p of placesInfo.data) {
+        if (p.placeId) {
+          placeNameMap.set(p.placeId, p.name || 'Roblox Experience');
+          if (p.universeId) placeToUniverse.set(p.placeId, p.universeId);
         }
       }
-      favGenre = top3Raw[0]?.genre || 'Приключения';
+      for (const g of top3Raw) {
+        if (placeNameMap.has(g.placeId)) {
+          g.name = placeNameMap.get(g.placeId);
+          g.rootPlaceId = g.placeId;
+          g.universeId = placeToUniverse.get(g.placeId) || 0;
+        }
+      }
+    }
+
+    // Догружаем жанры по настоящим universeId
+    const realUniverseIds = Array.from(new Set(top3Raw.map((g) => g.universeId).filter(Boolean)));
+    if (realUniverseIds.length > 0) {
+      const gamesInfo = await fetchJson(`https://games.roblox.com/v1/games?universeIds=${realUniverseIds.join(',')}`);
+      if (gamesInfo.ok && Array.isArray(gamesInfo.data?.data)) {
+        const genreMap = new Map(gamesInfo.data.data.map((g) => [g.id, g.genre || 'Приключения']));
+        for (const g of top3Raw) {
+          if (genreMap.has(g.universeId)) {
+            g.genre = genreMap.get(g.universeId);
+          }
+        }
+        favGenre = top3Raw[0]?.genre || 'Приключения';
+      }
     }
   }
 
-  if (rarestBadge && rareUId && universeNameMap.has(rareUId)) {
-    rarestBadge.gameName = universeNameMap.get(rareUId);
+  if (rarestBadge && rarePId && placeNameMap.has(rarePId)) {
+    rarestBadge.gameName = placeNameMap.get(rarePId);
   }
-  // 6. Геймпассы (если инвентарь открыт)
+
+  // 6. Геймпассы (отсеиваем свои донат-пассы и "снятые с продажи" цены > 10 000 R$)
   let passesValue = 0;
   let passesCount = 0;
   if (!isPrivate) {
-    const gpRes = await fetchJson(`https://inventory.roblox.com/v1/users/${userId}/assets/collectibles?limit=25`);
     const passListRes = await fetchJson(`https://apis.roblox.com/game-passes/v1/users/${userId}/game-passes?count=50`);
     if (passListRes.ok && Array.isArray(passListRes.data?.gamePasses)) {
-      passesCount = passListRes.data.gamePasses.length;
       for (const gp of passListRes.data.gamePasses) {
-        passesValue += gp.price || 0;
-      }
-    } else if (gpRes.ok && Array.isArray(gpRes.data?.data)) {
-      for (const item of gpRes.data.data) {
-        passesValue += item.recentAveragePrice || 0;
+        const isOwnPass = gp.creator?.creatorTargetId === userId;
+        const price = Number(gp.price) || 0;
+        if (!isOwnPass) {
+          passesCount++;
+          if (price > 0 && price <= 10000) {
+            passesValue += price;
+          }
+        }
       }
     }
   }
@@ -395,7 +426,8 @@ async function buildUserRecap(userId) {
 
   const b26Count = badges2026.length;
   const b25Count = badges2025.length;
-  const deltaPct = b25Count > 0 ? Math.round(((b26Count - b25Count) / b25Count) * 100) : (b26Count > 0 ? 100 : 0);
+  const rawDelta = b25Count >= 10 ? Math.round(((b26Count - b25Count) / b25Count) * 100) : (b26Count > 0 ? 100 : 0);
+  const deltaPct = Math.max(-95, Math.min(300, rawDelta));
 
   return {
     userId: user.id,
@@ -412,8 +444,8 @@ async function buildUserRecap(userId) {
     months,
     streak: maxStreak,
     chrono,
-    firstGame: (firstUId && universeNameMap.get(firstUId)) || top3Raw[0]?.name || 'Roblox',
-    lastGame: (lastUId && universeNameMap.get(lastUId)) || top3Raw[0]?.name || 'Roblox',
+    firstGame: (firstPId && placeNameMap.get(firstPId)) || top3Raw[0]?.name || 'Roblox',
+    lastGame: (lastPId && placeNameMap.get(lastPId)) || top3Raw[0]?.name || 'Roblox',
     uniqueGames: sortedGames.length,
     favGenre,
     topGames: top3Raw,
