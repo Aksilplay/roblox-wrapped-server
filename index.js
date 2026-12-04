@@ -178,17 +178,17 @@ async function buildUserRecap(userId) {
     });
 
     let catalogRes = await fetchJson(
-      'https://catalog.roblox.com/v1/catalog/items/details',
+      'https://catalog.roproxy.com/v1/catalog/items/details',
       { method: 'POST', headers: { 'Content-Type': 'application/json' }, body },
       false,
-      2
+      1
     );
     if (!catalogRes.ok) {
       catalogRes = await fetchJson(
         'https://catalog.roblox.com/v1/catalog/items/details',
         { method: 'POST', headers: { 'Content-Type': 'application/json' }, body },
         true,
-        2
+        1
       );
     }
 
@@ -214,7 +214,7 @@ async function buildUserRecap(userId) {
   const badges2025 = [];
   const rawRecentBadges = [];
   let stopEarly = false;
-  let datesBlocked = false;
+  let datesBlocked = true;
   let datesNeedCookie = false;
   let in2025Mode = false;
   let prevBoundaryMs = Date.now();
