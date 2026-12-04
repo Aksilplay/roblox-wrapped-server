@@ -144,7 +144,7 @@ async function buildUserRecap(userId) {
   let isPrivate = false;
   let cursor = '';
   let pagesFetched = 0;
-  const MAX_PAGES = 18; // Защита от слишком долгих аккаунтов
+  const MAX_PAGES = 18;
 
   const badges2026 = [];
   const badges2025 = [];
@@ -152,36 +152,40 @@ async function buildUserRecap(userId) {
 
   while (pagesFetched < MAX_PAGES && !stopEarly) {
     const url = `https://badges.roblox.com/v1/users/${userId}/badges?limit=100&sortOrder=Desc${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
-    const listRes = await fetchJson(url);
+    const listRes = await fetchJson(url, {}, false, 3);
 
     if (listRes.status === 403) {
       isPrivate = true;
       break;
     }
     if (!listRes.ok || !Array.isArray(listRes.data?.data) || listRes.data.data.length === 0) {
+      console.warn(`[Recap] badges list failed/empty for ${userId}: status=${listRes.status}`);
       break;
     }
 
     const pageBadges = listRes.data.data;
-    const ids = pageBadges.map((b) => b.id).join(',');
-
-    // Запрос точных дат получения бейджей (требует куку бота)
-    const datesRes = await fetchJson(
-      `https://badges.roblox.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${ids}`,
-      {},
-      true
-    );
-
-    if (datesRes.status === 403 || (datesRes.ok && (!datesRes.data?.data || datesRes.data.data.length === 0))) {
-      isPrivate = true;
-      break;
-    }
-
     const dateMap = new Map();
-    if (datesRes.ok && Array.isArray(datesRes.data?.data)) {
-      for (const d of datesRes.data.data) {
-        dateMap.set(d.badgeId, new Date(d.awardedDate));
+
+    // Запрашиваем даты пачками по 50 шт. БЕЗ куки (публичный эндпоинт)
+    for (let i = 0; i < pageBadges.length; i += 50) {
+      const chunkIds = pageBadges.slice(i, i + 50).map((b) => b.id).join(',');
+      const datesRes = await fetchJson(
+        `https://badges.roblox.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${chunkIds}`,
+        {},
+        false,
+        3
+      );
+
+      if (!datesRes.ok) {
+        console.warn(`[Recap] awarded-dates failed for ${userId}: status=${datesRes.status}`);
+        continue;
       }
+      if (Array.isArray(datesRes.data?.data)) {
+        for (const d of datesRes.data.data) {
+          dateMap.set(d.badgeId, new Date(d.awardedDate));
+        }
+      }
+      await sleep(150);
     }
 
     for (const b of pageBadges) {
@@ -202,7 +206,7 @@ async function buildUserRecap(userId) {
     cursor = listRes.data.nextPageCursor;
     if (!cursor) break;
     pagesFetched++;
-    await sleep(280); // Пауза между страницами против 429
+    await sleep(300);
   }
 
   // 5. Анализ бейджей 2026 года
@@ -227,7 +231,8 @@ async function buildUserRecap(userId) {
     else if (h >= 17) hourBuckets.evening++;
     else hourBuckets.day++;
 
-    const winRate = b.statistics?.winRatePercentage ?? 100;
+    const rawWinRate = b.statistics?.winRatePercentage ?? 1;
+    const winRate = rawWinRate <= 1 ? rawWinRate * 100 : rawWinRate;
     if (winRate < 1.0) hardcoreCount++;
     if (!rarestBadge || winRate < rarestBadge.winRate) {
       rarestBadge = {
