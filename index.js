@@ -166,31 +166,23 @@ async function buildUserRecap(userId) {
   const groupsCount = groupsRes.ok ? (groupsRes.data?.data?.length || 0) : 0;
   const outfitsCount = outfitsRes.ok && Array.isArray(outfitsRes.data?.data) ? outfitsRes.data.data.length : 0;
 
-  // 3. Оценка скина ОДНИМ пакетным запросом вместо 15 параллельных
+  // 3. Оценка скина: пакетный catalog.roblox.com + фоллбэк на economy.roproxy.com
   let skinValue = 0;
   let topItem = 'Классический стиль';
   let topItemPrice = -1;
 
   if (avatarRes.ok && Array.isArray(avatarRes.data?.assets) && avatarRes.data.assets.length > 0) {
-    const assets = avatarRes.data.assets.slice(0, 20);
+    const assets = avatarRes.data.assets.slice(0, 15);
     const body = JSON.stringify({
       items: assets.map((a) => ({ itemType: 'Asset', id: a.id }))
     });
 
-    let catalogRes = await fetchJson(
-      'https://catalog.roproxy.com/v1/catalog/items/details',
+    const catalogRes = await fetchJson(
+      'https://catalog.roblox.com/v1/catalog/items/details',
       { method: 'POST', headers: { 'Content-Type': 'application/json' }, body },
-      false,
-      1
+      true,
+      3
     );
-    if (!catalogRes.ok) {
-      catalogRes = await fetchJson(
-        'https://catalog.roblox.com/v1/catalog/items/details',
-        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body },
-        true,
-        1
-      );
-    }
 
     if (catalogRes.ok && Array.isArray(catalogRes.data?.data)) {
       for (const item of catalogRes.data.data) {
@@ -200,6 +192,27 @@ async function buildUserRecap(userId) {
           topItemPrice = price;
           topItem = item.name || topItem;
         }
+      }
+    } else {
+      console.warn(`[Recap] catalog details failed (${catalogRes.status}), using economy.roproxy fallback`);
+      // Фоллбэк: мягкие GET-запросы по 3 шт. через roproxy (без CSRF)
+      for (let i = 0; i < assets.length; i += 3) {
+        const chunk = assets.slice(i, i + 3);
+        const results = await Promise.all(
+          chunk.map(async (asset) => {
+            const info = await fetchJson(`https://economy.roproxy.com/v2/assets/${asset.id}/details`, {}, false, 1);
+            const price = info.ok ? (Number(info.data?.PriceInRobux) || 0) : 0;
+            return { name: asset.name, price };
+          })
+        );
+        for (const it of results) {
+          skinValue += it.price;
+          if (it.price > topItemPrice) {
+            topItemPrice = it.price;
+            topItem = it.name;
+          }
+        }
+        await sleep(250);
       }
     }
   }
