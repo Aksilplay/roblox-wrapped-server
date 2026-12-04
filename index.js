@@ -38,7 +38,8 @@ async function fetchJson(url, options = {}, useCookie = false, retries = 2) {
         continue;
       }
       if (!res.ok) {
-        return { ok: false, status: res.status, data: null };
+        const errText = await res.text().catch(() => '');
+        return { ok: false, status: res.status, data: null, errorText: errText.slice(0, 200) };
       }
       const data = await res.json();
       return { ok: true, status: res.status, data };
@@ -151,34 +152,33 @@ async function buildUserRecap(userId) {
   let stopEarly = false;
 
   while (pagesFetched < MAX_PAGES && !stopEarly) {
-    const url = `https://badges.roblox.com/v1/users/${userId}/badges?limit=100&sortOrder=Desc${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
-    const listRes = await fetchJson(url, {}, true, 3);
+    const url = `https://badges.roproxy.com/v1/users/${userId}/badges?limit=100&sortOrder=Desc${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+    const listRes = await fetchJson(url, {}, false, 3);
 
     if (listRes.status === 403) {
-      console.warn(`[Recap] badges list 403 (private) for ${userId}`);
+      console.warn(`[Recap] badges list 403 for ${userId}: ${listRes.errorText}`);
       isPrivate = true;
       break;
     }
     if (!listRes.ok || !Array.isArray(listRes.data?.data) || listRes.data.data.length === 0) {
-      console.warn(`[Recap] badges list failed/empty for ${userId}: status=${listRes.status}`);
+      console.warn(`[Recap] badges list failed/empty for ${userId}: status=${listRes.status} body=${listRes.errorText}`);
       break;
     }
 
     const pageBadges = listRes.data.data;
     const dateMap = new Map();
 
-    // Запрашиваем даты пачками по 50 шт. БЕЗ куки (публичный эндпоинт)
     for (let i = 0; i < pageBadges.length; i += 50) {
       const chunkIds = pageBadges.slice(i, i + 50).map((b) => b.id).join(',');
       const datesRes = await fetchJson(
-      `https://badges.roblox.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${chunkIds}`,
-      {},
-      true,
-      3
-    );
+        `https://badges.roproxy.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${chunkIds}`,
+        {},
+        false,
+        3
+      );
 
       if (!datesRes.ok) {
-        console.warn(`[Recap] awarded-dates failed for ${userId}: status=${datesRes.status}`);
+        console.warn(`[Recap] awarded-dates failed for ${userId}: status=${datesRes.status} body=${datesRes.errorText}`);
         continue;
       }
       if (Array.isArray(datesRes.data?.data)) {
@@ -388,18 +388,25 @@ app.get('/api/recap/:target', async (req, res) => {
     return res.status(404).json({ error: 'PLAYER_NOT_FOUND' });
   }
 
+  console.log(`[API] /api/recap/${target} (userId=${userId}, refresh=${forceRefresh})`);
+
   // Проверка кэша
   const cached = cache.get(userId);
   if (!forceRefresh && cached && Date.now() - cached.generatedAt < CACHE_TTL_MS) {
+    console.log(`[API] cache hit for ${userId}`);
     return res.json({ cached: true, queuePosition: 0, data: cached });
   }
 
   // Если этот игрок уже парсится прямо сейчас — ждём тот же промис
   if (inFlight.has(userId)) {
     try {
-      const data = await inFlight.get(userId);
-      return res.json({ cached: false, queuePosition: 0, data });
-    } catch (e) {
+      const data = await promise;
+      if (!data.isPrivate) {
+        cache.set(userId, data);
+      }
+      inFlight.delete(userId);
+      res.json({ cached: false, queuePosition, data });
+    }
       return res.status(500).json({ error: e.message });
     }
   }
