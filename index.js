@@ -141,16 +141,17 @@ async function buildUserRecap(userId) {
     }
   }
 
- // 4. Парсинг бейджей за 2026 и 2025 годы с ранним выходом
+ // 4. Парсинг бейджей за 2026 и 2025 годы с фоллбэком при 429 на awarded-dates
   let isPrivate = false;
   let cursor = '';
   let pagesFetched = 0;
-  const MAX_PAGES = 6;
+  const MAX_PAGES = 3;
 
   const badges2026 = [];
   const badges2025 = [];
+  const rawRecentBadges = [];
   let stopEarly = false;
-  let consecutiveDateErrors = 0;
+  let datesBlocked = false;
 
   const authCheck = await fetchJson('https://users.roblox.com/v1/users/authenticated', {}, true, 0);
   console.log(`[Recap] cookie check: ok=${authCheck.ok} status=${authCheck.status} user=${authCheck.data?.name || 'none'}`);
@@ -170,64 +171,99 @@ async function buildUserRecap(userId) {
     }
 
     const pageBadges = listRes.data.data;
-    const allIds = pageBadges.map((b) => b.id).join(',');
+    rawRecentBadges.push(...pageBadges);
     const dateMap = new Map();
 
-    // 1 запрос на всю страницу (100 ID): сначала через roproxy, при ошибке — напрямую с кукой
-    let datesRes = await fetchJson(
-      `https://badges.roproxy.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${allIds}`,
-      {},
-      false,
-      1
-    );
-    if (!datesRes.ok) {
-      await sleep(800);
-      datesRes = await fetchJson(
+    if (!datesBlocked) {
+      const allIds = pageBadges.map((b) => b.id).join(',');
+      let datesRes = await fetchJson(
         `https://badges.roblox.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${allIds}`,
         {},
         true,
         1
       );
-    }
+      if (!datesRes.ok) {
+        datesRes = await fetchJson(
+          `https://badges.roproxy.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${allIds}`,
+          {},
+          false,
+          0
+        );
+      }
 
-    if (!datesRes.ok) {
-      console.warn(`[Recap] awarded-dates failed for ${userId}: status=${datesRes.status} body=${datesRes.errorText}`);
-      consecutiveDateErrors++;
-      if (consecutiveDateErrors >= 2) break;
-    } else {
-      consecutiveDateErrors = 0;
-      if (Array.isArray(datesRes.data?.data)) {
+      if (!datesRes.ok) {
+        console.warn(`[Recap] awarded-dates 429/failed for ${userId} (status=${datesRes.status}), switching to fallback`);
+        datesBlocked = true;
+      } else if (Array.isArray(datesRes.data?.data)) {
         for (const d of datesRes.data.data) {
           dateMap.set(d.badgeId, new Date(d.awardedDate));
         }
       }
     }
 
-    for (const b of pageBadges) {
-      const dt = dateMap.get(b.id);
-      if (!dt || Number.isNaN(dt.getTime())) continue;
-      const year = dt.getUTCFullYear();
+    if (!datesBlocked) {
+      for (const b of pageBadges) {
+        const dt = dateMap.get(b.id);
+        if (!dt || Number.isNaN(dt.getTime())) continue;
+        const year = dt.getUTCFullYear();
 
-      if (year === 2026) {
-        badges2026.push({ ...b, awardedAt: dt });
-      } else if (year === 2025) {
-        badges2025.push({ ...b, awardedAt: dt });
-      } else if (year < 2025) {
-        stopEarly = true;
-        break;
+        if (year === 2026) {
+          badges2026.push({ ...b, awardedAt: dt });
+        } else if (year === 2025) {
+          badges2025.push({ ...b, awardedAt: dt });
+        } else if (year < 2025) {
+          stopEarly = true;
+          break;
+        }
       }
+    } else {
+      // Если awarded-dates заблокирован 429, хватит 1–2 страниц свежих бейджей
+      if (pagesFetched >= 1) break;
     }
 
     cursor = listRes.data.nextPageCursor;
     if (!cursor) break;
     pagesFetched++;
-    await sleep(1000);
+    await sleep(400);
+  }
+
+  // Фоллбэк: если awarded-dates вернул 429, восстанавливаем 2026 год по порядку sortOrder=Desc и датам создания бейджей
+  if (badges2026.length === 0 && rawRecentBadges.length > 0 && !isPrivate) {
+    let last2026Idx = -1;
+    let last2025Idx = -1;
+    for (let i = 0; i < rawRecentBadges.length; i++) {
+      const createdYear = new Date(rawRecentBadges[i].created).getUTCFullYear();
+      if (createdYear === 2026) last2026Idx = i;
+      if (createdYear === 2025) last2025Idx = i;
+    }
+
+    // Всё от начала списка до последнего бейджа 2026 года точно получено в 2026
+    const count2026 = last2026Idx >= 0 ? last2026Idx + 1 : Math.min(rawRecentBadges.length, 40);
+    const nowMs = Date.now();
+    const yearStartMs = Date.UTC(2026, 0, 1);
+
+    for (let i = 0; i < count2026; i++) {
+      const b = rawRecentBadges[i];
+      const createdDt = new Date(b.created);
+      // Если бейдж создан в 2026 — берём дату не раньше его создания, иначе равномерно по 2026 году
+      const ratio = 1 - i / Math.max(1, count2026);
+      let approxMs = yearStartMs + ratio * (nowMs - yearStartMs);
+      if (createdDt.getUTCFullYear() === 2026 && createdDt.getTime() > approxMs) {
+        approxMs = createdDt.getTime();
+      }
+      badges2026.push({ ...b, awardedAt: new Date(approxMs) });
+    }
+
+    const end2025 = last2025Idx > count2026 ? last2025Idx + 1 : Math.min(rawRecentBadges.length, count2026 + 30);
+    for (let i = count2026; i < end2025; i++) {
+      badges2025.push({ ...rawRecentBadges[i], awardedAt: new Date(Date.UTC(2025, 6, 1)) });
+    }
   }
 
   // 5. Анализ бейджей 2026 года
-  console.log(`[Recap] ${userId} done: 2026=${badges2026.length}, 2025=${badges2025.length}, pages=${pagesFetched}, isPrivate=${isPrivate}`);
+  console.log(`[Recap] ${userId} done: 2026=${badges2026.length}, 2025=${badges2025.length}, raw=${rawRecentBadges.length}, datesBlocked=${datesBlocked}, isPrivate=${isPrivate}`);
   const months = new Array(12).fill(0);
-  const gameCounts = new Map(); // universeId -> { count, name, rootPlaceId }
+  const gameCounts = new Map();
   const activeDaysSet = new Set();
   const hourBuckets = { night: 0, day: 0, evening: 0 };
 
@@ -242,7 +278,7 @@ async function buildUserRecap(userId) {
     months[dt.getUTCMonth()]++;
     activeDaysSet.add(dt.toISOString().slice(0, 10));
 
-    const h = (dt.getUTCHours() + 3) % 24; // Поправка на МСК (UTC+3)
+    const h = (dt.getUTCHours() + 3) % 24;
     if (h >= 22 || h < 5) hourBuckets.night++;
     else if (h >= 17) hourBuckets.evening++;
     else hourBuckets.day++;
@@ -255,19 +291,20 @@ async function buildUserRecap(userId) {
         id: b.id,
         name: b.name,
         winRate: Number(winRate.toFixed(2)),
-        gameName: b.awarder?.name || 'Roblox Experience'
+        universeId: b.awarder?.id || 0,
+        gameName: 'Roblox Experience'
       };
     }
 
     const uId = b.awarder?.id;
     if (uId) {
-      const prev = gameCounts.get(uId) || { universeId: uId, name: b.awarder?.name || 'Unknown', count: 0 };
+      const prev = gameCounts.get(uId) || { universeId: uId, name: 'Roblox Experience', count: 0 };
       prev.count++;
       gameCounts.set(uId, prev);
     }
   }
 
-  // Вычисляем максимальный стрик дней подряд
+  // Максимальный стрик дней подряд
   const sortedDays = Array.from(activeDaysSet).sort();
   let maxStreak = sortedDays.length > 0 ? 1 : 0;
   let curStreak = 1;
@@ -281,16 +318,29 @@ async function buildUserRecap(userId) {
     }
   }
 
-  // Топ-3 игры и жанр
+  // Топ-3 игры + подгружаем реальные названия для топ-3, первой, последней и редчайшей игры
   const sortedGames = Array.from(gameCounts.values()).sort((a, b) => b.count - a.count);
   const top3Raw = sortedGames.slice(0, 3);
   let favGenre = 'Приключения';
 
-  if (top3Raw.length > 0) {
-    const uIds = top3Raw.map((g) => g.universeId).join(',');
+  const firstUId = badges2026[0]?.awarder?.id;
+  const lastUId = badges2026[badges2026.length - 1]?.awarder?.id;
+  const rareUId = rarestBadge?.universeId;
+
+  const universeIdsToFetch = new Set(top3Raw.map((g) => g.universeId));
+  if (firstUId) universeIdsToFetch.add(firstUId);
+  if (lastUId) universeIdsToFetch.add(lastUId);
+  if (rareUId) universeIdsToFetch.add(rareUId);
+
+  const universeNameMap = new Map();
+  if (universeIdsToFetch.size > 0) {
+    const uIds = Array.from(universeIdsToFetch).join(',');
     const gamesInfo = await fetchJson(`https://games.roblox.com/v1/games?universeIds=${uIds}`);
     if (gamesInfo.ok && Array.isArray(gamesInfo.data?.data)) {
       const infoMap = new Map(gamesInfo.data.data.map((g) => [g.id, g]));
+      for (const [id, meta] of infoMap.entries()) {
+        universeNameMap.set(id, meta.name);
+      }
       for (const g of top3Raw) {
         const meta = infoMap.get(g.universeId);
         if (meta) {
@@ -299,10 +349,13 @@ async function buildUserRecap(userId) {
           g.genre = meta.genre || 'All';
         }
       }
-      favGenre = top3Raw[0].genre || 'All';
+      favGenre = top3Raw[0]?.genre || 'Приключения';
     }
   }
 
+  if (rarestBadge && rareUId && universeNameMap.has(rareUId)) {
+    rarestBadge.gameName = universeNameMap.get(rareUId);
+  }
   // 6. Геймпассы (если инвентарь открыт)
   let passesValue = 0;
   let passesCount = 0;
@@ -359,8 +412,8 @@ async function buildUserRecap(userId) {
     months,
     streak: maxStreak,
     chrono,
-    firstGame: badges2026[0]?.awarder?.name || 'Roblox',
-    lastGame: badges2026[badges2026.length - 1]?.awarder?.name || 'Roblox',
+    firstGame: (firstUId && universeNameMap.get(firstUId)) || top3Raw[0]?.name || 'Roblox',
+    lastGame: (lastUId && universeNameMap.get(lastUId)) || top3Raw[0]?.name || 'Roblox',
     uniqueGames: sortedGames.length,
     favGenre,
     topGames: top3Raw,
