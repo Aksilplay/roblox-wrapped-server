@@ -400,13 +400,9 @@ app.get('/api/recap/:target', async (req, res) => {
   // Если этот игрок уже парсится прямо сейчас — ждём тот же промис
   if (inFlight.has(userId)) {
     try {
-      const data = await promise;
-      if (!data.isPrivate) {
-        cache.set(userId, data);
-      }
-      inFlight.delete(userId);
-      res.json({ cached: false, queuePosition, data });
-    }
+      const data = await inFlight.get(userId);
+      return res.json({ cached: false, queuePosition: 0, data });
+    } catch (e) {
       return res.status(500).json({ error: e.message });
     }
   }
@@ -417,7 +413,9 @@ app.get('/api/recap/:target', async (req, res) => {
 
   try {
     const data = await promise;
-    cache.set(userId, data);
+    if (!data.isPrivate) {
+      cache.set(userId, data);
+    }
     inFlight.delete(userId);
     res.json({ cached: false, queuePosition, data });
   } catch (err) {
