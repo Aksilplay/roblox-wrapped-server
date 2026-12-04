@@ -20,7 +20,7 @@ const MAX_CONCURRENT = 1;
 
 // Глобальный ритм для запросов с кукой (минимум 1.5 сек между запросами)
 let lastCookieReqAt = 0;
-const COOKIE_MIN_DELAY_MS = 1500;
+const COOKIE_MIN_DELAY_MS = 1000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -204,17 +204,91 @@ async function buildUserRecap(userId) {
     }
   }
 
-  // 4. Парсинг бейджей за 2026 и 2025 годы с паузами и фоллбэком
+ // 4. Парсинг бейджей за 2026 и 2025 годы: бинарный поиск границы + лимит 6 страниц
   let isPrivate = false;
   let cursor = '';
   let pagesFetched = 0;
-  const MAX_PAGES = 3;
+  const MAX_PAGES = 6;
 
   const badges2026 = [];
   const badges2025 = [];
   const rawRecentBadges = [];
   let stopEarly = false;
   let datesBlocked = false;
+  let datesNeedCookie = false;
+  let in2025Mode = false;
+  let prevBoundaryMs = Date.now();
+
+  // Одиночный запрос даты для 1 бейджа (сначала без куки, при 401/403 — с кукой)
+  async function getAwardedDate(badgeId) {
+    let res = await fetchJson(
+      `https://badges.roblox.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${badgeId}`,
+      {},
+      datesNeedCookie,
+      1
+    );
+    if (!res.ok && !datesNeedCookie && (res.status === 401 || res.status === 403)) {
+      datesNeedCookie = true;
+      res = await fetchJson(
+        `https://badges.roblox.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${badgeId}`,
+        {},
+        true,
+        1
+      );
+    }
+    if (!res.ok) {
+      console.warn(`[Recap] awarded-dates(1) failed for ${userId}: status=${res.status} body=${res.errorText}`);
+      return { blocked: true, date: null };
+    }
+    const rawDate = res.data?.data?.[0]?.awardedDate;
+    if (!rawDate) return { blocked: false, date: null };
+    const dt = new Date(rawDate);
+    return { blocked: false, date: Number.isNaN(dt.getTime()) ? null : dt };
+  }
+
+  // Бинарный поиск индекса, где заканчивается targetYear (список идёт от новых к старым)
+  async function findYearSplitIndex(pageBadges, targetYear, startIdx = 0) {
+    let lo = startIdx;
+    let hi = pageBadges.length - 1;
+    let lastInYearMs = null;
+
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const midRes = await getAwardedDate(pageBadges[mid].id);
+      if (midRes.blocked) {
+        datesBlocked = true;
+        return { splitIdx: lo, lastInYearMs };
+      }
+      if (!midRes.date) {
+        hi = mid - 1;
+        continue;
+      }
+      if (midRes.date.getUTCFullYear() >= targetYear) {
+        lastInYearMs = midRes.date.getTime();
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+      await sleep(200);
+    }
+    return { splitIdx: lo, lastInYearMs };
+  }
+
+  // Равномерно раскидываем даты для пачки бейджей между реальными границами [newestMs .. oldestMs]
+  function pushInterpolated(targetArr, slice, newestMs, oldestMs, year) {
+    const startMs = Math.max(newestMs, oldestMs);
+    const endMs = Math.min(newestMs, oldestMs);
+    for (let i = 0; i < slice.length; i++) {
+      const b = slice[i];
+      const ratio = i / Math.max(1, slice.length - 1);
+      let ms = startMs - ratio * (startMs - endMs);
+      const createdDt = new Date(b.created);
+      if (createdDt.getUTCFullYear() === year && createdDt.getTime() > ms && createdDt.getTime() <= startMs) {
+        ms = createdDt.getTime();
+      }
+      targetArr.push({ ...b, awardedAt: new Date(ms) });
+    }
+  }
 
   while (pagesFetched < MAX_PAGES && !stopEarly) {
     const url = `https://badges.roblox.com/v1/users/${userId}/badges?limit=100&sortOrder=Desc${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
@@ -232,40 +306,69 @@ async function buildUserRecap(userId) {
 
     const pageBadges = listRes.data.data;
     rawRecentBadges.push(...pageBadges);
-    const dateMap = new Map();
 
     if (!datesBlocked) {
-      const allIds = pageBadges.map((b) => b.id).join(',');
-      const datesRes = await fetchJson(
-        `https://badges.roblox.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${allIds}`,
-        {},
-        true,
-        1
-      );
-
-      if (!datesRes.ok) {
-        console.warn(`[Recap] awarded-dates blocked for ${userId} (status=${datesRes.status}), switching to fallback`);
-        datesBlocked = true;
-      } else if (Array.isArray(datesRes.data?.data)) {
-        for (const d of datesRes.data.data) {
-          dateMap.set(d.badgeId, new Date(d.awardedDate));
+      // На первой странице берём реальную дату самого свежего бейджа
+      let pageNewestMs = prevBoundaryMs;
+      if (pagesFetched === 0) {
+        const firstRes = await getAwardedDate(pageBadges[0].id);
+        if (firstRes.blocked) {
+          datesBlocked = true;
+        } else if (firstRes.date) {
+          pageNewestMs = firstRes.date.getTime();
         }
       }
-    }
 
-    if (!datesBlocked) {
-      for (const b of pageBadges) {
-        const dt = dateMap.get(b.id);
-        if (!dt || Number.isNaN(dt.getTime())) continue;
-        const year = dt.getUTCFullYear();
+      if (!datesBlocked) {
+        // Проверяем ПОСЛЕДНИЙ бейдж на странице
+        const lastRes = await getAwardedDate(pageBadges[pageBadges.length - 1].id);
+        if (lastRes.blocked) {
+          datesBlocked = true;
+        } else if (lastRes.date) {
+          const lastYear = lastRes.date.getUTCFullYear();
+          const lastMs = lastRes.date.getTime();
 
-        if (year === 2026) {
-          badges2026.push({ ...b, awardedAt: dt });
-        } else if (year === 2025) {
-          badges2025.push({ ...b, awardedAt: dt });
-        } else if (year < 2025) {
-          stopEarly = true;
-          break;
+          if (!in2025Mode) {
+            if (lastYear === 2026) {
+              // Вся страница — 2026 год, идём дальше
+              pushInterpolated(badges2026, pageBadges, pageNewestMs, lastMs, 2026);
+              prevBoundaryMs = lastMs;
+            } else {
+              // Граница 2026 года на этой странице — ищем бинарным поиском
+              const { splitIdx, lastInYearMs } = await findYearSplitIndex(pageBadges, 2026, 0);
+              if (!datesBlocked) {
+                const slice2026 = pageBadges.slice(0, splitIdx);
+                if (slice2026.length > 0) {
+                  pushInterpolated(badges2026, slice2026, pageNewestMs, lastInYearMs || Date.UTC(2026, 0, 1), 2026);
+                }
+                in2025Mode = true;
+
+                // Разбираемся с хвостом страницы (2025 год или старше)
+                if (lastYear === 2025) {
+                  pushInterpolated(badges2025, pageBadges.slice(splitIdx), Date.UTC(2025, 11, 31), lastMs, 2025);
+                  prevBoundaryMs = lastMs;
+                } else {
+                  const res25 = await findYearSplitIndex(pageBadges, 2025, splitIdx);
+                  if (!datesBlocked && res25.splitIdx > splitIdx) {
+                    pushInterpolated(badges2025, pageBadges.slice(splitIdx, res25.splitIdx), Date.UTC(2025, 11, 31), res25.lastInYearMs || Date.UTC(2025, 0, 1), 2025);
+                  }
+                  stopEarly = true;
+                }
+              }
+            }
+          } else {
+            // Уже считаем 2025 год
+            if (lastYear === 2025) {
+              pushInterpolated(badges2025, pageBadges, pageNewestMs, lastMs, 2025);
+              prevBoundaryMs = lastMs;
+            } else {
+              const res25 = await findYearSplitIndex(pageBadges, 2025, 0);
+              if (!datesBlocked && res25.splitIdx > 0) {
+                pushInterpolated(badges2025, pageBadges.slice(0, res25.splitIdx), pageNewestMs, res25.lastInYearMs || Date.UTC(2025, 0, 1), 2025);
+              }
+              stopEarly = true;
+            }
+          }
         }
       }
     }
@@ -275,7 +378,7 @@ async function buildUserRecap(userId) {
     pagesFetched++;
   }
 
-  // Фоллбэк: если awarded-dates недоступен, восстанавливаем 2026 и 2025 по порядку sortOrder=Desc и датам создания
+  // Фоллбэк на случай, если awarded-dates всё-таки заблокирован даже по 1 ID
   if (badges2026.length === 0 && rawRecentBadges.length > 0 && !isPrivate) {
     let last2026Idx = -1;
     let last2025Idx = -1;
@@ -286,19 +389,7 @@ async function buildUserRecap(userId) {
     }
 
     const count2026 = last2026Idx >= 0 ? last2026Idx + 1 : Math.min(rawRecentBadges.length, 40);
-    const nowMs = Date.now();
-    const yearStartMs = Date.UTC(2026, 0, 1);
-
-    for (let i = 0; i < count2026; i++) {
-      const b = rawRecentBadges[i];
-      const createdDt = new Date(b.created);
-      const ratio = 1 - i / Math.max(1, count2026);
-      let approxMs = yearStartMs + ratio * (nowMs - yearStartMs);
-      if (createdDt.getUTCFullYear() === 2026 && createdDt.getTime() > approxMs) {
-        approxMs = createdDt.getTime();
-      }
-      badges2026.push({ ...b, awardedAt: new Date(approxMs) });
-    }
+    pushInterpolated(badges2026, rawRecentBadges.slice(0, count2026), Date.now(), Date.UTC(2026, 0, 1), 2026);
 
     const end2025 = last2025Idx > count2026 ? last2025Idx + 1 : rawRecentBadges.length;
     for (let i = count2026; i < end2025; i++) {
