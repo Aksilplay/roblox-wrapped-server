@@ -151,9 +151,12 @@ async function buildUserRecap(userId) {
   const badges2025 = [];
   let stopEarly = false;
 
+  const authCheck = await fetchJson('https://users.roblox.com/v1/users/authenticated', {}, true, 0);
+  console.log(`[Recap] cookie check: ok=${authCheck.ok} status=${authCheck.status} user=${authCheck.data?.name || 'none'} body=${authCheck.errorText || ''}`);
+
   while (pagesFetched < MAX_PAGES && !stopEarly) {
-    const url = `https://badges.roproxy.com/v1/users/${userId}/badges?limit=100&sortOrder=Desc${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
-    const listRes = await fetchJson(url, {}, false, 3);
+    const url = `https://badges.roblox.com/v1/users/${userId}/badges?limit=100&sortOrder=Desc${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+    const listRes = await fetchJson(url, {}, true, 3);
 
     if (listRes.status === 403) {
       console.warn(`[Recap] badges list 403 for ${userId}: ${listRes.errorText}`);
@@ -171,9 +174,9 @@ async function buildUserRecap(userId) {
     for (let i = 0; i < pageBadges.length; i += 50) {
       const chunkIds = pageBadges.slice(i, i + 50).map((b) => b.id).join(',');
       const datesRes = await fetchJson(
-        `https://badges.roproxy.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${chunkIds}`,
+        `https://badges.roblox.com/v1/users/${userId}/badges/awarded-dates?badgeIds=${chunkIds}`,
         {},
-        false,
+        true,
         3
       );
 
