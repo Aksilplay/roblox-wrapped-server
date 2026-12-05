@@ -657,8 +657,15 @@ app.get('/api/recap/:target', async (req, res) => {
 
   try {
     const data = await promise;
-    if (!data.isPrivate) {
+    const hasEmptyBadgesAndGames =
+      (Number(data.badges2026) || 0) === 0 &&
+      (Number(data.badges2025) || 0) === 0 &&
+      (!Array.isArray(data.topGames) || data.topGames.length === 0);
+
+    if (!data.isPrivate && !hasEmptyBadgesAndGames) {
       cache.set(userId, data);
+    } else {
+      cache.delete(userId);
     }
     inFlight.delete(userId);
     res.json({ cached: false, queuePosition, data });
